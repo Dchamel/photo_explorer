@@ -9,9 +9,13 @@ slint::include_modules!();
 
 mod anim_cache;
 mod anim_playback;
+mod slideshow;
 
 use anim_cache::{AnimFrame, AnimFramesCache, ANIM_CACHE_MAX_BYTES};
 use anim_playback::{effective_delay_ms, AnimPlayback};
+use slideshow::{
+    clamp_interval, is_animated_ext, AnimEvent, MemoryFavorites, Slideshow, SlideshowOrder, Step,
+};
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -19,7 +23,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::core::ports::{AuthOutcome, Authenticator};
+use crate::core::ports::{AuthOutcome, Authenticator, FavoritesStore};
 use crate::security::SecurityService;
 
 /// 4.3e — следующий индекс при авто-скипе битого файла.
@@ -1075,6 +1079,20 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         /// 4.7d — состояние проигрывания (мост UI ⇄ аниматор): пауза,
         /// скорость, перемотка. Атомики — без блокировок, Send.
         playback: Arc<AnimPlayback>,
+        /// Этап 1 — контроллер слайдшоу (очередь/порядок/повтор/блокировки).
+        /// Rc<RefCell>: живёт в UI-потоке, как nav_mode.
+        slideshow: Rc<RefCell<Slideshow>>,
+        /// Этап 1 — таймер автоперехода слайдшоу (интервал 2..100 сек).
+        /// Перезапускается на каждом переходе (slideshow_sync_timer).
+        slideshow_timer: slint::Timer,
+        /// Этап 1 — заглушка избранного (контракт FavoritesStore; этап 2
+        /// подменит персистентным хранилищем). UI-поток — RefCell ок.
+        favorites: Rc<MemoryFavorites>,
+        /// Этап 1 — слабая ссылка контекста на себя: таймеру нужен
+        /// доступ к контексту из колбэка, а Rc-цикл (ctx → таймер →
+        /// колбэк → ctx) не должен держать контекст вечно. Заполняется
+        /// ОДИН раз сразу после создания viewer_ctx (см. ниже).
+        self_weak: RefCell<Option<std::rc::Weak<ViewerCtx>>>,
     }
 
     impl ViewerCtx {
@@ -1363,6 +1381,21 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                                             if settings.loop_animation_on() {
                                                 match crate::media::VideoStream::open(&video_path) {
                                                     Ok(s) => {
+                                                        // Этап 1 — loop: слайдшоу
+                                                        // блокирует автопереход.
+                                                        let ui_weak_hold = ui_weak.clone();
+                                                        let _ = slint::invoke_from_event_loop(
+                                                            move || {
+                                                                if let Some(w) =
+                                                                    ui_weak_hold.upgrade()
+                                                                {
+                                                                    w.invoke_slideshow_anim_event(
+                                                                        idx,
+                                                                        AnimEvent::Hold.code(),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
                                                         stream = s;
                                                         started = std::time::Instant::now();
                                                         playback.set_frame(0);
@@ -1375,6 +1408,19 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                                                     }
                                                     Err(_) => break 'video,
                                                 }
+                                            }
+                                            // Этап 1 — конец без loop: сообщить
+                                            // слайдшоу (переход к следующему).
+                                            {
+                                                let ui_weak_fin = ui_weak.clone();
+                                                let _ = slint::invoke_from_event_loop(move || {
+                                                    if let Some(w) = ui_weak_fin.upgrade() {
+                                                        w.invoke_slideshow_anim_event(
+                                                            idx,
+                                                            AnimEvent::Finished.code(),
+                                                        );
+                                                    }
+                                                });
                                             }
                                             break 'video;
                                         }
@@ -1473,6 +1519,13 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                                         if w_ui.get_viewer_index() != idx {
                                             return;
                                         }
+                                        // Этап 1 — видео не открылось: аниматора
+                                        // не будет — сообщить слайдшоу Static,
+                                        // иначе anim_wait зависнет.
+                                        w_ui.invoke_slideshow_anim_event(
+                                            idx,
+                                            AnimEvent::Static.code(),
+                                        );
                                         let mut buf =
                                             slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(
                                                 w, h,
@@ -1532,9 +1585,22 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                                         lock_or_recover(&anim_cache).put(path, frames.clone());
                                         frames
                                     }
-                                    Ok(_) => return, // статика — не анимируем
-                                    Err(e) => {
-                                        log::debug!("анимация: кадры не декодировались: {e}");
+                                    // Статика (кадров ≤ 1) или ошибка декода:
+                                    // аниматора не будет — Этап 1: сообщить
+                                    // слайдшоу Static, иначе anim_wait зависнет.
+                                    res => {
+                                        if let Err(e) = res {
+                                            log::debug!("анимация: кадры не декодировались: {e}");
+                                        }
+                                        let ui_weak_static = ui_weak.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(w) = ui_weak_static.upgrade() {
+                                                w.invoke_slideshow_anim_event(
+                                                    idx,
+                                                    AnimEvent::Static.code(),
+                                                );
+                                            }
+                                        });
                                         return;
                                     }
                                 }
@@ -1760,6 +1826,152 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                 let _ = self.bg_tx.send(LoadTask::Preload { path });
             }
         }
+
+        // --- Этап 1 — слайдшоу: интеграция контроллера с viewer ---
+
+        /// Skip-множество очереди слайдшоу: битые ∪ скрытые фильтром ∪
+        /// не-избранные (при источнике «только ♥»). Единая точка (DRY).
+        fn slideshow_skip_set(&self) -> std::collections::HashSet<i32> {
+            let mut s = self.skip_set();
+            let only_fav = self.slideshow.borrow().favorites_only();
+            if only_fav {
+                let p = lock_or_recover(&self.photos);
+                for (i, ph) in p.iter().enumerate() {
+                    if !self.favorites.is_favorite(&ph.path) {
+                        s.insert(i as i32);
+                    }
+                }
+            }
+            s
+        }
+
+        /// Синхронизация таймера автоперехода с состоянием контроллера:
+        /// таймер взводится ТОЛЬКО когда автопереход разрешён (идёт, не
+        /// пауза, не hold, не ждём анимацию) — иначе останавливается.
+        /// Единая точка планирования (KISS): вызывается после каждого
+        /// изменения состояния (старт/пауза/переход/событие анимации).
+        fn slideshow_sync_timer(&self) {
+            let ss = self.slideshow.borrow();
+            let allowed = ss.is_running() && !ss.is_paused() && !ss.is_hold() && !ss.is_anim_wait();
+            drop(ss);
+            if !allowed {
+                self.slideshow_timer.stop();
+                return;
+            }
+            let interval = self.slideshow.borrow().interval();
+            // Weak на сам контекст: таймер не должен держать его вечно
+            // (Rc-цикл). До заполнения self_weak (первый sync до создания
+            // контекста) таймер не взводится — слайдшоу ещё не мог идти.
+            let Some(weak) = self.self_weak.borrow().clone() else {
+                self.slideshow_timer.stop();
+                return;
+            };
+            self.slideshow_timer
+                .start(slint::TimerMode::Repeated, interval, move || {
+                    let Some(ctx) = weak.upgrade() else { return };
+                    ctx.slideshow_auto_tick();
+                });
+        }
+
+        /// Тик таймера: автопереход к следующему элементу очереди.
+        /// Двойная защита: колбэк таймера живёт в UI-потоке, но контроллер
+        /// мог остановиться между тиками — auto_advance вернёт None.
+        fn slideshow_auto_tick(&self) {
+            let count = lock_or_recover(&self.photos).len() as i32;
+            let skip = self.slideshow_skip_set();
+            let step = self.slideshow.borrow_mut().auto_advance(count, &skip);
+            self.slideshow_apply_step(step);
+        }
+
+        /// Применить решение контроллера: переход к элементу (через тот
+        /// же единый switch_to_photo — без fade/slide-анимаций) или стоп
+        /// (гасим панель, таймер уже остановлен sync'ом).
+        fn slideshow_apply_step(&self, step: Option<Step>) {
+            match step {
+                Some(Step::Show(idx)) => {
+                    log::debug!("slideshow: переход → index={idx}");
+                    if let Some(w) = self.ui_weak.upgrade() {
+                        w.set_viewer_index(idx);
+                        w.set_viewer_zoom(1.0);
+                        w.set_viewer_offset_x(0.0);
+                        w.set_viewer_offset_y(0.0);
+                        // Этап 1 — подсветка ♥ нового элемента.
+                        let fav = {
+                            let p = lock_or_recover(&self.photos);
+                            p.get(idx.max(0) as usize)
+                                .map(|ph| self.favorites.is_favorite(&ph.path))
+                                .unwrap_or(false)
+                        };
+                        w.set_viewer_favorite(fav);
+                    }
+                    self.last_direction.store(1, Ordering::SeqCst);
+                    self.switch_to_photo(idx, 0, true);
+                    self.slideshow_after_switch(idx);
+                }
+                Some(Step::Finished) => {
+                    log::info!("slideshow: очередь исчерпана — стоп");
+                    self.slideshow_stop_ui();
+                }
+                None => {}
+            }
+            self.slideshow_sync_timer();
+        }
+
+        /// Пост-обработка перехода слайдшоу: анимированный элемент (GIF/
+        /// видео) либо БЛОКИРУЕТ автопереход (loop: играет по кругу,
+        /// переход только по ручной стрелке — требование заказчика),
+        /// либо переводит контроллер в ожидание конца проигрывания
+        /// (без loop: таймер молчит, аниматор пришлёт Finished).
+        /// Статика — таймер продолжает тикать.
+        fn slideshow_after_switch(&self, idx: i32) {
+            let ext = {
+                let p = lock_or_recover(&self.photos);
+                p.get(idx.max(0) as usize)
+                    .and_then(|ph| {
+                        ph.path
+                            .extension()
+                            .and_then(|e| e.to_str().map(|s| s.to_string()))
+                    })
+                    .unwrap_or_default()
+            };
+            if is_animated_ext(&ext) {
+                let loop_on = self.settings.loop_animation_on();
+                let mut ss = self.slideshow.borrow_mut();
+                if loop_on {
+                    ss.set_hold(true);
+                    ss.set_anim_wait(false);
+                    log::debug!(
+                        "slideshow: элемент {idx} loop-анимация — автопереход заблокирован"
+                    );
+                } else {
+                    ss.set_anim_wait(true);
+                    log::debug!("slideshow: элемент {idx} анимированный — жду конца проигрывания");
+                }
+            }
+            self.slideshow_sync_ui();
+        }
+
+        /// Обновить UI-свойства слайдшоу из контроллера — ЕДИНЫЙ источник
+        /// истины (DRY): колбэки меняют контроллер и зовут sync, а не пишут
+        /// свойства вручную. Slint дедуплицирует одинаковые записи.
+        fn slideshow_sync_ui(&self) {
+            let ss = self.slideshow.borrow();
+            if let Some(w) = self.ui_weak.upgrade() {
+                w.set_slideshow_active(ss.is_running());
+                w.set_slideshow_paused(ss.is_paused());
+                w.set_slideshow_order(ss.order().as_str().into());
+                w.set_slideshow_repeat(ss.repeat());
+                w.set_slideshow_favorites_only(ss.favorites_only());
+                w.set_slideshow_interval(clamp_interval(ss.interval().as_secs() as i32));
+            }
+        }
+
+        /// Полный стоп слайдшоу: контроллер + UI + таймер.
+        fn slideshow_stop_ui(&self) {
+            self.slideshow.borrow_mut().stop();
+            self.slideshow_sync_ui();
+            self.slideshow_sync_timer();
+        }
     }
 
     // 4.3i — единый контекст вьюера: колбэки открытия, next/prev и скипа
@@ -1783,7 +1995,13 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         settings: global_settings.clone(),        // 4.7a-fix2 — анимация из перехода
         anim_cache: Arc::new(Mutex::new(AnimFramesCache::new(ANIM_CACHE_MAX_BYTES))), // 4.7c
         playback: Arc::new(AnimPlayback::new()),  // 4.7d — панель управления
+        slideshow: Rc::new(RefCell::new(Slideshow::new())), // Этап 1 — контроллер
+        slideshow_timer: slint::Timer::default(), // Этап 1 — таймер автоперехода
+        favorites: Rc::new(MemoryFavorites::new()), // Этап 1 — заглушка избранного
+        self_weak: RefCell::new(None),            // Этап 1 — заполняется ниже
     });
+    // Этап 1 — self-weak: таймеру нужен контекст, Rc-цикл недопустим.
+    *viewer_ctx.self_weak.borrow_mut() = Some(Rc::downgrade(&viewer_ctx));
 
     /// Подпись режима ресайза для логов [CONC]: «1 поток» или «ultra N потоков».
     /// Читает атомики настроек на момент вызова (без блокировок).
@@ -2120,6 +2338,10 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_weak_pause.upgrade() {
                                 w.set_anim_paused(true);
+                                // Этап 1 — слайдшоу: анимация доиграла без
+                                // loop → сообщить контроллеру (переход к
+                                // следующему элементу очереди).
+                                w.invoke_slideshow_anim_event(index, AnimEvent::Finished.code());
                             }
                         });
                         log::debug!(
@@ -2130,6 +2352,14 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                         // cur остаётся на последнем кадре; цикл продолжит
                         // крутиться по паузе (тики 30мс) — ждёт ▶ или уход.
                     } else {
+                        // Этап 1 — loop: слайдшоу блокирует автопереход
+                        // (повторные коды Hold контроллером игнорируются).
+                        let ui_weak_hold = ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_weak_hold.upgrade() {
+                                w.invoke_slideshow_anim_event(index, AnimEvent::Hold.code());
+                            }
+                        });
                         cur = 0; // по кругу
                     }
                 } else {
@@ -3423,6 +3653,194 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
             }
         });
     }
+
+    // --- Этап 1 — колбэки слайдшоу ---
+
+    // «▶ Слайдшоу» (верхняя кнопка): запуск с ТЕКУЩЕГО элемента или стоп.
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_toggle(move || {
+            let running = ctx.slideshow.borrow().is_running();
+            if running {
+                log::info!("slideshow: стоп (кнопка)");
+                ctx.slideshow_stop_ui();
+                return;
+            }
+            // Запуск: очередь строится от текущего элемента (он первый).
+            let count = lock_or_recover(&ctx.photos).len() as i32;
+            let cur = ctx
+                .ui_weak
+                .upgrade()
+                .map(|w| w.get_viewer_index())
+                .unwrap_or(0);
+            let skip = ctx.slideshow_skip_set();
+            let started = ctx.slideshow.borrow_mut().start(count, cur, &skip);
+            if !started {
+                log::warn!("slideshow: показывать нечего (очередь пуста) — не запускаю");
+                ctx.slideshow_sync_ui();
+                return;
+            }
+            log::info!(
+                "slideshow: запуск с index={cur} ({} элементов в очереди)",
+                count
+            );
+            ctx.slideshow_sync_ui();
+            // Стартовый элемент: перезапускаем через единый switch_to_photo —
+            // потоки проигрывателя стартуют ЗАНОВО (события Static/Hold/
+            // Finished гарантированы в любом состоянии элемента, даже если
+            // анимация доиграла и встала на автопаузу до запуска слайдшоу).
+            // Статика перезагрузится мгновенно из кэша (без мигания).
+            ctx.last_direction.store(1, Ordering::SeqCst);
+            ctx.switch_to_photo(cur, 0, true);
+            ctx.slideshow_after_switch(cur);
+            ctx.slideshow_sync_timer();
+        });
+    }
+    // ⏸/▶ — пауза/продолжение слайдшоу.
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_pause(move || {
+            let paused = !ctx.slideshow.borrow().is_paused();
+            log::info!("slideshow: пауза → {paused}");
+            ctx.slideshow.borrow_mut().set_paused(paused);
+            ctx.slideshow_sync_ui();
+            ctx.slideshow_sync_timer();
+        });
+    }
+    // Интервал, сек: кламп 2..100 (контракт заказчика), применяется к
+    // следующему тику (таймер перезапускается с новым интервалом).
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_set_interval(move |secs| {
+            let secs = clamp_interval(secs);
+            log::info!("slideshow: интервал → {secs} сек");
+            ctx.slideshow.borrow_mut().set_interval(secs);
+            ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
+            ctx.slideshow_sync_timer();
+        });
+    }
+    // Порядок: sequential | random (random строится заново на проход).
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_set_order(move |order| {
+            let ord = SlideshowOrder::parse(&order);
+            log::info!("slideshow: порядок → {}", ord.as_str());
+            ctx.slideshow.borrow_mut().set_order(ord);
+            // Очередь перестраивается от текущего элемента немедленно.
+            let count = lock_or_recover(&ctx.photos).len() as i32;
+            let cur = ctx
+                .ui_weak
+                .upgrade()
+                .map(|w| w.get_viewer_index())
+                .unwrap_or(0);
+            let skip = ctx.slideshow_skip_set();
+            let ok = ctx.slideshow.borrow_mut().rebuild_queue(cur, count, &skip);
+            if !ok {
+                ctx.slideshow_stop_ui();
+            }
+            ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
+            ctx.slideshow_sync_timer();
+        });
+    }
+    // Повтор очереди: после последнего элемента — новый проход.
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_set_repeat(move |on| {
+            log::info!("slideshow: повтор → {on}");
+            ctx.slideshow.borrow_mut().set_repeat(on);
+            ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
+        });
+    }
+    // Источник «только избранные»: очередь фильтруется по заглушке
+    // избранного (этап 2 подключит персистентное хранилище).
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_set_favorites_only(move |on| {
+            log::info!("slideshow: только избранные → {on}");
+            ctx.slideshow.borrow_mut().set_favorites_only(on);
+            let count = lock_or_recover(&ctx.photos).len() as i32;
+            let cur = ctx
+                .ui_weak
+                .upgrade()
+                .map(|w| w.get_viewer_index())
+                .unwrap_or(0);
+            let skip = ctx.slideshow_skip_set();
+            let ok = ctx.slideshow.borrow_mut().rebuild_queue(cur, count, &skip);
+            if !ok {
+                log::warn!("slideshow: избранных нет — слайдшоу остановлено");
+                ctx.slideshow_stop_ui();
+            }
+            ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
+            ctx.slideshow_sync_timer();
+        });
+    }
+    // ♥ — добавить/убрать ТЕКУЩИЙ элемент из избранного (заглушка этапа 1:
+    // in-memory; этап 2 — FavoritesStore с сохранением).
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_toggle_favorite(move || {
+            let Some(w) = ctx.ui_weak.upgrade() else {
+                return;
+            };
+            let idx = w.get_viewer_index();
+            let path = {
+                let p = lock_or_recover(&ctx.photos);
+                match p.get(idx.max(0) as usize) {
+                    Some(ph) => ph.path.clone(),
+                    None => return,
+                }
+            };
+            let now_fav = ctx.favorites.toggle(&path);
+            log::info!(
+                "slideshow: избранное {} → {}",
+                if now_fav {
+                    "добавлено"
+                } else {
+                    "снято"
+                },
+                path.display()
+            );
+            w.set_viewer_favorite(now_fav);
+            // Источник «только ♥»: очередь могла измениться — пересобрать.
+            if ctx.slideshow.borrow().favorites_only() {
+                let count = lock_or_recover(&ctx.photos).len() as i32;
+                let skip = ctx.slideshow_skip_set();
+                let ok = ctx.slideshow.borrow_mut().rebuild_queue(idx, count, &skip);
+                if !ok {
+                    ctx.slideshow_stop_ui();
+                }
+                ctx.slideshow_sync_timer();
+            }
+        });
+    }
+    // Событие проигрывателя анимации (GIF-аниматор/видео-поток шлёт
+    // (index, код)): Static → таймер, Hold (loop) → блокировка автоперехода,
+    // Finished (конец без loop) → переход к следующему элементу очереди.
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_slideshow_anim_event(move |index, code| {
+            let event = AnimEvent::from_code(code);
+            // Сверка индекса: событие актуально только для текущего кадра
+            // (листание рвёт аниматор по поколению, но подстраховка).
+            let cur = ctx
+                .ui_weak
+                .upgrade()
+                .map(|w| w.get_viewer_index())
+                .unwrap_or(-1);
+            if index != cur {
+                log::debug!("slideshow: событие анимации устарело ({index} ≠ {cur}) — игнор");
+                return;
+            }
+            log::debug!("slideshow: событие анимации idx={index} → {event:?}");
+            let count = lock_or_recover(&ctx.photos).len() as i32;
+            let skip = ctx.slideshow_skip_set();
+            let step = ctx
+                .slideshow
+                .borrow_mut()
+                .on_anim_event(event, count, &skip);
+            ctx.slideshow_apply_step(step);
+        });
+    }
     // 4.6c-fix4 — открыть папку с логами в Проводнике (Windows).
     // Папку берём из пути лога (logging::log_path), не дублируем знание.
     {
@@ -3558,10 +3976,16 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         });
     }
     // Закрыть viewer: выходим из полноэкранного режима, возвращаем оконный.
+    // Этап 1 — слайдшоу останавливается вместе с просмотром (панель гаснет).
     {
         let ui_weak = ui.as_weak();
+        let ctx = viewer_ctx.clone();
         ui.on_close_viewer(move || {
             log::info!("viewer: закрытие");
+            if ctx.slideshow.borrow().is_running() {
+                log::info!("slideshow: стоп (закрытие viewer)");
+                ctx.slideshow_stop_ui();
+            }
             if let Some(w) = ui_weak.upgrade() {
                 w.set_show_viewer(false);
                 w.window().set_fullscreen(false);
@@ -3579,6 +4003,15 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
     {
         let ctx = viewer_ctx.clone();
         ui.on_viewer_next(move || {
+            // Этап 1 — слайдшоу идёт: стрелка = ручной шаг очереди
+            // (снимает loop-блокировку и продолжает показ).
+            if ctx.slideshow.borrow().is_running() {
+                let count = lock_or_recover(&ctx.photos).len() as i32;
+                let skip = ctx.slideshow_skip_set();
+                let step = ctx.slideshow.borrow_mut().manual_step(1, count, &skip);
+                ctx.slideshow_apply_step(step);
+                return;
+            }
             ctx.last_direction.store(1, Ordering::SeqCst); // 4.3e — листаем вперёд.
             let count = lock_or_recover(&ctx.photos).len() as i32;
             let cur = ctx
@@ -3628,6 +4061,14 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
     {
         let ctx = viewer_ctx.clone();
         ui.on_viewer_prev(move || {
+            // Этап 1 — слайдшоу идёт: стрелка = ручной шаг очереди.
+            if ctx.slideshow.borrow().is_running() {
+                let count = lock_or_recover(&ctx.photos).len() as i32;
+                let skip = ctx.slideshow_skip_set();
+                let step = ctx.slideshow.borrow_mut().manual_step(-1, count, &skip);
+                ctx.slideshow_apply_step(step);
+                return;
+            }
             ctx.last_direction.store(-1, Ordering::SeqCst); // 4.3e — листаем назад.
             let count = lock_or_recover(&ctx.photos).len() as i32;
             let cur = ctx
@@ -3785,6 +4226,19 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                 w.set_viewer_zoom(1.0);
                 w.set_viewer_offset_x(0.0);
                 w.set_viewer_offset_y(0.0);
+            }
+            // Этап 1 — скип увёл с элемента очереди слайдшоу: синхронизируем
+            // очередь с фактически показанным (иначе следующий автопереход
+            // вернул бы на уже просмотренный элемент).
+            if ctx.slideshow.borrow().is_running() {
+                let count = lock_or_recover(&ctx.photos).len() as i32;
+                let skip_set = ctx.slideshow_skip_set();
+                let ok = ctx.slideshow.borrow_mut().resync_to(idx, count, &skip_set);
+                if !ok {
+                    ctx.slideshow_stop_ui();
+                }
+                ctx.slideshow_after_switch(idx);
+                ctx.slideshow_sync_timer();
             }
             // 4.3i — переход скипа устроен как у next/prev: единый
             // switch_to_photo (одно поколение делят миниатюра и чёткое).

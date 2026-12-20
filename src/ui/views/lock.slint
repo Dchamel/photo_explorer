@@ -333,6 +333,21 @@ export component GalleryScreen inherits Window {
     // 4.7b-2-fix — панель в режиме ВИДЕО: шкала и подпись в СЕКУНДАХ
     // («MM:SS / MM:SS», бегунок = мс), у GIF — кадры («Кадр N / M»).
     in-out property <bool> anim-is-video: false;
+    // --- Этап 1 — слайдшоу: состояние и настройки ---
+    // Слайдшоу активно (панель управления видна в viewer).
+    in-out property <bool> slideshow-active: false;
+    // Пауза слайдшоу (⏸/▶ на панели).
+    in-out property <bool> slideshow-paused: false;
+    // Интервал автоперехода, сек (2..100, клампит Rust).
+    in-out property <int> slideshow-interval: 5;
+    // Порядок: "sequential" | "random" (random строится заново на проход).
+    in-out property <string> slideshow-order: "sequential";
+    // Повтор очереди (после последнего — новый проход).
+    in-out property <bool> slideshow-repeat: false;
+    // Источник «только избранные» (хранилище — этап 2, пока заглушка).
+    in-out property <bool> slideshow-favorites-only: false;
+    // Текущее фото в избранном (подсветка ♥).
+    in-out property <bool> viewer-favorite: false;
     // Диалог переименования проекта (Slint, без нативных диалогов).
     in-out property <bool> rename-visible: false;
     in-out property <string> rename-text: "";
@@ -363,6 +378,24 @@ export component GalleryScreen inherits Window {
     callback anim-toggle-pause();
     // Бегунок скорости: десятые множителя 1..20 (×0.1..×2.0).
     callback anim-set-speed(int);
+    // --- Этап 1 — слайдшоу ---
+    // Верхняя кнопка «▶ Слайдшоу»: запуск (с текущего элемента) / стоп.
+    callback slideshow-toggle();
+    // ⏸/▶ пауза/продолжение слайдшоу.
+    callback slideshow-pause();
+    // Интервал, сек (Rust клампит в 2..100).
+    callback slideshow-set-interval(int);
+    // Порядок "sequential" | "random".
+    callback slideshow-set-order(string);
+    // Повтор очереди.
+    callback slideshow-set-repeat(bool);
+    // Источник «только избранные».
+    callback slideshow-set-favorites-only(bool);
+    // ♥ — добавить/убрать текущий элемент из избранного (заглушка этапа 1).
+    callback slideshow-toggle-favorite();
+    // Событие проигрывателя анимации для слайдшоу: (index, код 0/1/2 =
+    // Static/Hold/Finished). Шлют GIF-аниматор и видео-поток.
+    callback slideshow-anim-event(int, int);
     // 4.6c-fix4 — доступ к логам из вкладки «Отладка» (Windows).
     callback open-logs-folder();     // открыть папку с логами (проводник)
     callback open-log-file();        // открыть лог в программе по умолчанию
@@ -493,6 +526,10 @@ export component GalleryScreen inherits Window {
                         vertical-alignment: center;
                     }
                 }
+                // Этап 1 — «▶ Слайдшоу»: кнопка перенесена ВНУТРЬ viewer
+                // (верхний правый угол, рядом с «×») — в панели галереи она
+                // была недоступна: viewer открывается ПОВЕРХ панели на весь
+                // экран, и кнопку нельзя нажать до запуска слайдшоу.
                 // «⚙ Настройки» проекта (каркас под 4.4).
                 Rectangle {
                     width: 130px;
@@ -933,6 +970,35 @@ export component GalleryScreen inherits Window {
                 }
             }
 
+            // Этап 1 — «▶ Слайдшоу»: запуск с ТЕКУЩЕГО фото / стоп.
+            // Сверху-справа, слева от «×»; автоскрытие общее (controls-visible).
+            // Клик возвращает фокус FocusScope — клавиатура (Esc/←/→) жива.
+            Rectangle {
+                x: parent.width - 56px - 16px - 118px;
+                y: 16px;
+                width: 110px;
+                height: 40px;
+                background: root.slideshow-active ? #2a4d6fcc : #000000aa;
+                border-radius: 20px;
+                border-width: root.slideshow-active ? 1px : 0px;
+                border-color: #ffffff66;
+                opacity: root.controls-visible ? 1.0 : 0.0;
+                TouchArea {
+                    clicked => {
+                        root.slideshow-toggle();
+                        vs.focus();
+                    }
+                }
+                Text {
+                    text: root.slideshow-active ? "⏹ Стоп" : "▶ Слайдшоу";
+                    color: white;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
             // Кнопка закрытия (×) сверху-справа. Прозрачность по controls-visible.
             Rectangle {
                 x: parent.width - 56px - 16px;
@@ -1129,6 +1195,201 @@ export component GalleryScreen inherits Window {
                                 root.anim-set-speed(Math.round(f));
                                 vs.focus();
                             }
+                        }
+                    }
+                }
+            }
+
+            // --- Этап 1 — панель управления слайдшоу (общее внутреннее меню
+            // просмотра): пауза/продолжение, интервал 2..100 сек, порядок,
+            // повтор, ♥ избранного текущего элемента, источник «только ♥»,
+            // стоп. Стрелки ←/→ на экране = next/previous слайдшоу (ручная
+            // стрелка снимает loop-блокировку и продолжает очередь).
+            // GIF/видео сохраняют СВОЮ нижнюю панель (anim-active): эта
+            // панель поднимается над ней, не перекрывая.
+            if root.slideshow-active : Rectangle {
+                height: 64px;
+                width: Math.min(880px, parent.width - 32px);
+                x: (parent.width - self.width) / 2;
+                // Над панелью анимации (64px + 20px отступ), если та видна.
+                y: parent.height - self.height - (root.anim-active ? 104px : 20px);
+                background: #000000cc;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: #ffffff22;
+                // Плавное появление/исчезание — как у панели анимации.
+                opacity: root.controls-visible ? 1.0 : 0.0;
+                animate opacity { duration: 200ms; easing: ease-in-out; }
+                // Панель не гаснет под курсором (события перехватываются).
+                TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.move {
+                            root.mouse-moved();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 12px;
+                    alignment: center;
+
+                    // ⏸/▶ — пауза/продолжение слайдшоу.
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: #ffffff14;
+                        TouchArea {
+                            clicked => {
+                                root.slideshow-pause();
+                                vs.focus();
+                            }
+                        }
+                        Text {
+                            text: root.slideshow-paused ? "▶" : "⏸";
+                            color: white;
+                            font-size: 20px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Интервал автоперехода: подпись «N сек» + бегунок 2..100.
+                    VerticalLayout {
+                        alignment: center;
+                        padding: 0px;
+                        spacing: 2px;
+                        Text {
+                            text: "Интервал: " + root.slideshow-interval + " сек";
+                            color: #ffffffcc;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                        Slider {
+                            width: 150px;
+                            minimum: 2;
+                            maximum: 100;
+                            value: root.slideshow-interval;
+                            changed(f) => {
+                                root.slideshow-set-interval(Math.round(f));
+                                vs.focus();
+                            }
+                        }
+                    }
+
+                    // Порядок: ➡ последовательный / 🔀 случайный
+                    // (random строится заново на каждый проход).
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: root.slideshow-order == "random" ? #2a4d6f : #ffffff14;
+                        border-width: root.slideshow-order == "random" ? 1px : 0px;
+                        border-color: Theme.accent;
+                        TouchArea {
+                            clicked => {
+                                root.slideshow-set-order(
+                                    root.slideshow-order == "random" ? "sequential" : "random");
+                                vs.focus();
+                            }
+                        }
+                        Text {
+                            text: root.slideshow-order == "random" ? "🔀" : "➡";
+                            font-size: 18px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // 🔁 — повтор очереди (после последнего — новый проход).
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: root.slideshow-repeat ? #2a4d6f : #ffffff14;
+                        border-width: root.slideshow-repeat ? 1px : 0px;
+                        border-color: Theme.accent;
+                        TouchArea {
+                            clicked => {
+                                root.slideshow-set-repeat(!root.slideshow-repeat);
+                                vs.focus();
+                            }
+                        }
+                        Text {
+                            text: "🔁";
+                            font-size: 20px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // ♥ — добавить/убрать ТЕКУЩИЙ элемент из избранного
+                    // (хранилище — этап 2; сейчас in-memory заглушка).
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: root.viewer-favorite ? #2a4d6f : #ffffff14;
+                        border-width: root.viewer-favorite ? 1px : 0px;
+                        border-color: Theme.accent;
+                        TouchArea {
+                            clicked => {
+                                root.slideshow-toggle-favorite();
+                                vs.focus();
+                            }
+                        }
+                        Text {
+                            text: root.viewer-favorite ? "♥" : "♡";
+                            color: root.viewer-favorite ? #ff6b81 : white;
+                            font-size: 20px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // ♥-источник «только избранные» (этап 2 подключит
+                    // хранилище; сейчас очередь фильтруется заглушкой).
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: root.slideshow-favorites-only ? #2a4d6f : #ffffff14;
+                        border-width: root.slideshow-favorites-only ? 1px : 0px;
+                        border-color: Theme.accent;
+                        TouchArea {
+                            clicked => {
+                                root.slideshow-set-favorites-only(!root.slideshow-favorites-only);
+                                vs.focus();
+                            }
+                        }
+                        Text {
+                            text: "♥️‍⬛";
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // ⏹ — стоп слайдшоу (панель гаснет, остаёмся на фото).
+                    Rectangle {
+                        width: 44px;
+                        height: 44px;
+                        border-radius: 22px;
+                        background: #ffffff14;
+                        TouchArea {
+                            clicked => {
+                                root.slideshow-toggle();
+                                vs.focus();
+                            }
+                        }
+                        Text {
+                            text: "⏹";
+                            color: white;
+                            font-size: 18px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
                         }
                     }
                 }
