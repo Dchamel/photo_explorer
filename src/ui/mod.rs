@@ -9,13 +9,13 @@ slint::include_modules!();
 
 mod anim_cache;
 mod anim_playback;
-mod slideshow;
+// 0.7.0 — публичный: src/settings.rs использует clamp_interval и
+// INTERVAL_DEFAULT_SECS (единый источник правды клампа 2..100).
+pub mod slideshow;
 
 use anim_cache::{AnimFrame, AnimFramesCache, ANIM_CACHE_MAX_BYTES};
 use anim_playback::{effective_delay_ms, AnimPlayback};
-use slideshow::{
-    clamp_interval, is_animated_ext, AnimEvent, MemoryFavorites, Slideshow, SlideshowOrder, Step,
-};
+use slideshow::{clamp_interval, is_animated_ext, AnimEvent, Slideshow, SlideshowOrder, Step};
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -667,6 +667,46 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         }
     }
 
+    /// Этап 2 — обновляет сетку «Избранное» из персистентного хранилища.
+    /// Миниатюры — из дискового кэша (мгновенно, как обложки сессий);
+    /// недоступные пути — карточки-заглушки с пометкой «⚠ файл не найден»
+    /// (is-broken=true): НЕ исчезают, чистятся только кнопкой prune.
+    fn refresh_favorites_list(
+        favorites: &std::rc::Rc<crate::favorites::JsonFavoritesStore>,
+        thumbs: &Arc<FileSystemThumbnailProvider>,
+        ui_weak: &slint::Weak<GalleryScreen>,
+    ) {
+        let items = favorites.items();
+        let missing = items.iter().filter(|it| !it.path.exists()).count();
+        if let Some(w) = ui_weak.upgrade() {
+            let list: Vec<ThumbItem> = items
+                .iter()
+                .map(|it| {
+                    let photo = Photo {
+                        path: it.path.clone(),
+                        file_name: it
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        size_bytes: 0,
+                        modified: 0,
+                    };
+                    if !it.path.exists() {
+                        // Путь недоступен: карточка-пометка, не исчезает.
+                        return thumb_item_from(placeholder_for(&it.path), true);
+                    }
+                    match thumbs.thumbnail(&photo) {
+                        Ok(t) => thumb_item_from(t, false),
+                        Err(_) => thumb_item_from(placeholder_for(&it.path), true),
+                    }
+                })
+                .collect();
+            w.set_favorites_list(slint::ModelRc::new(slint::VecModel::from(list)));
+            w.set_favorites_missing(missing as i32);
+        }
+    }
+
     /// LRU-кэш полных изображений в памяти: путь -> (RGBA-данные, ширина, высота).
     type ViewerCache = lru::LruCache<std::path::PathBuf, (Vec<u8>, u32, u32)>;
 
@@ -730,11 +770,28 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         .join("photo_explorer")
         .join("sessions");
     let store = Arc::new(JsonSessionStore::new(sessions_dir));
-    // Показываем экран «Проекты» при входе (если есть сохранённые сессии).
+
+    // Этап 2 — персистентное хранилище избранного:
+    // %LOCALAPPDATA%/photo_explorer/favorites.json (рядом с сессиями).
+    // Загружается ОДИН раз при старте; каждое изменение (toggle/prune)
+    // сохраняется на диск атомарно (tmp + rename) — избранное переживает
+    // перезапуск приложения. Порт FavoritesStore, реализация — адаптер
+    // (Hexagonal): UI-слой знает только контракт порта.
+    let favorites_store = Rc::new(crate::favorites::JsonFavoritesStore::new(
+        dirs::data_local_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("photo_explorer")
+            .join("favorites.json"),
+    ));
+    // Показываем экран «Проекты» при входе (если есть сохранённые сессии
+    // или избранное — на стартовом экране есть что показать; кнопка
+    // «♥ Избранное» живёт именно на нём).
     {
         let ui_weak = ui.as_weak();
         let has_any = store.summaries().map(|l| !l.is_empty()).unwrap_or(false);
-        if has_any {
+        // Этап 2 — непустое избранное тоже повод показать стартовый экран.
+        let has_fav = !favorites_store.favorites().is_empty();
+        if has_any || has_fav {
             if let Some(w) = ui_weak.upgrade() {
                 w.set_show_start(true);
             }
@@ -784,6 +841,8 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
     // по умолчанию — бережёт батарею) + число ядер (по умолчанию половина).
     // Воркер читает атомики при каждом декоде — смена настройки применяется
     // к СЛЕДУЮЩЕМУ кадру без перезапуска. Хранение: %LOCALAPPDATA%.
+    // 0.7.0 — здесь же настройки слайдшоу (interval/order/repeat):
+    // загружаются ОДИН раз, применяются к контроллеру ниже.
     let global_settings: Arc<crate::settings::GlobalSettings> = Arc::new(crate::settings::load());
     let (ultra_on, ultra_threads) = global_settings.snapshot();
     log::info!("viewer: настройки Ультра-скорости: включена={ultra_on}, потоков={ultra_threads}");
@@ -794,6 +853,11 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
     // 4.3e — автоскрытие управления viewer: кнопки гаснут через 2.5с бездействия.
     const CONTROLS_HIDE_MS: u64 = 2500;
     let controls_timer = std::rc::Rc::new(slint::Timer::default());
+    // 0.7.0 — блокировка автоскрытия: курсор над панелью slideshow/анимации
+    // или pointer pressed/dragging (тянем бегунок) — таймер не взводится.
+    // Счётчик: несколько панелей могут держать hold одновременно (GIF в
+    // слайдшоу), поэтому Rust-сторона агрегирует по флагу из Slint.
+    let controls_hold = std::rc::Rc::new(std::cell::Cell::new(false));
 
     // 4.3d-v6 — ОДИН постоянный воркер-поток (вместо spawn на задачу).
     // Раньше на каждое нажатие создавался новый ОС-поток; при удержании их
@@ -1085,9 +1149,10 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         /// Этап 1 — таймер автоперехода слайдшоу (интервал 2..100 сек).
         /// Перезапускается на каждом переходе (slideshow_sync_timer).
         slideshow_timer: slint::Timer,
-        /// Этап 1 — заглушка избранного (контракт FavoritesStore; этап 2
-        /// подменит персистентным хранилищем). UI-поток — RefCell ок.
-        favorites: Rc<MemoryFavorites>,
+        /// Этап 2 — персистентное хранилище избранного (JSON в AppData):
+        /// контракт порта FavoritesStore, реализация — JsonFavoritesStore.
+        /// UI-поток — единственный писатель, RefCell внутри ок.
+        favorites: Rc<crate::favorites::JsonFavoritesStore>,
         /// Этап 1 — слабая ссылка контекста на себя: таймеру нужен
         /// доступ к контексту из колбэка, а Rc-цикл (ctx → таймер →
         /// колбэк → ctx) не должен держать контекст вечно. Заполняется
@@ -1997,11 +2062,97 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         playback: Arc::new(AnimPlayback::new()),  // 4.7d — панель управления
         slideshow: Rc::new(RefCell::new(Slideshow::new())), // Этап 1 — контроллер
         slideshow_timer: slint::Timer::default(), // Этап 1 — таймер автоперехода
-        favorites: Rc::new(MemoryFavorites::new()), // Этап 1 — заглушка избранного
+        favorites: favorites_store.clone(),       // Этап 2 — персистентное избранное
         self_weak: RefCell::new(None),            // Этап 1 — заполняется ниже
     });
     // Этап 1 — self-weak: таймеру нужен контекст, Rc-цикл недопустим.
     *viewer_ctx.self_weak.borrow_mut() = Some(Rc::downgrade(&viewer_ctx));
+
+    // 0.7.0 — настройки слайдшоу из settings.json применяются к
+    // контроллеру ОДИН раз при старте (загрузка — в crate::settings::load,
+    // кламп интервала — там же). Временное состояние (running/paused/hold)
+    // НЕ сохраняется — контроллер стартует чистым, как раньше.
+    {
+        let interval = global_settings.slideshow_interval.load(Ordering::Relaxed) as i32;
+        let random = global_settings.slideshow_random.load(Ordering::Relaxed);
+        let repeat = global_settings.slideshow_repeat.load(Ordering::Relaxed);
+        let mut ss = viewer_ctx.slideshow.borrow_mut();
+        ss.set_interval(interval);
+        ss.set_order(if random {
+            SlideshowOrder::Random
+        } else {
+            SlideshowOrder::Sequential
+        });
+        ss.set_repeat(repeat);
+        drop(ss);
+        viewer_ctx.slideshow_sync_ui();
+        log::info!(
+            "slideshow: настройки из settings.json — интервал {interval} сек, порядок {}, повтор={repeat}",
+            if random { "random" } else { "sequential" }
+        );
+    }
+
+    /// Этап 2 — открыть просмотрщик на списке ИЗБРАННОГО: photos :=
+    /// доступные пути из хранилища (порядок добавления), чистые skip-наборы,
+    /// edge-листание. `click_path` — путь карточки, по которой кликнули
+    /// (None → первое фото списка). Экран избранного НЕ закрывается:
+    /// после Esc пользователь возвращается на него. Возвращает false,
+    /// если показывать нечего (пусто/путь не найден).
+    fn open_favorites_viewer(
+        ctx: &Rc<ViewerCtx>,
+        favorites: &std::rc::Rc<crate::favorites::JsonFavoritesStore>,
+        click_path: Option<String>,
+    ) -> bool {
+        // Снапшот избранного: только ДОСТУПНЫЕ пути (недоступные нечем
+        // показать — они остаются карточками-пометками на экране).
+        let fav_photos: Vec<Photo> = favorites
+            .favorites()
+            .into_iter()
+            .filter(|p| p.exists())
+            .map(|p| Photo {
+                file_name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                path: p,
+                size_bytes: 0,
+                modified: 0,
+            })
+            .collect();
+        if fav_photos.is_empty() {
+            return false;
+        }
+        let index = match click_path {
+            Some(s) => fav_photos
+                .iter()
+                .position(|ph| ph.path.to_string_lossy() == s),
+            None => Some(0),
+        };
+        let Some(index) = index else {
+            return false;
+        };
+        let index = index as i32;
+        *lock_or_recover(&ctx.photos) = fav_photos;
+        // Чистые skip-наборы: список уже отфильтрован по существованию,
+        // битых/скрытых фильтром в нём нет; режим проекта не применим.
+        ctx.broken.borrow_mut().clear();
+        *ctx.filtered_out.borrow_mut() = std::collections::HashSet::new();
+        ctx.set_nav(NavMode::Edge);
+        if let Some(w) = ctx.ui_weak.upgrade() {
+            w.set_viewer_index(index);
+            w.set_show_viewer(true);
+            w.set_viewer_zoom(1.0);
+            w.set_viewer_offset_x(0.0);
+            w.set_viewer_offset_y(0.0);
+            // Всё в списке — избранное: ♥ подсвечен.
+            w.set_viewer_favorite(true);
+            w.window().set_fullscreen(true);
+            log::info!("viewer: fullscreen ON");
+        }
+        ctx.last_direction.store(1, Ordering::SeqCst);
+        ctx.switch_to_photo(index, 0, true);
+        true
+    }
 
     /// Подпись режима ресайза для логов [CONC]: «1 поток» или «ultra N потоков».
     /// Читает атомики настроек на момент вызова (без блокировок).
@@ -3304,6 +3455,102 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    // --- Этап 2 — колбэки экрана «Избранное» ---
+
+    // «♥ Избранное» (кнопка на стартовом экране): показать экран.
+    // Сетка строится из персистентного хранилища при каждом открытии —
+    // актуальна после ♥-переключений в просмотрщике и после prune.
+    {
+        let ui_weak = ui.as_weak();
+        let favorites = favorites_store.clone();
+        let thumbs = thumbs.clone();
+        ui.on_show_favorites(move || {
+            log::info!("favorites: открыть экран избранного");
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_favorites_prune_label("".into());
+                w.set_favorites_mode(true);
+            }
+            refresh_favorites_list(&favorites, &thumbs, &ui_weak);
+        });
+    }
+    // «← Назад»: вернуться на стартовый экран (оттуда пришли).
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_close_favorites(move || {
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_favorites_mode(false);
+                w.set_show_start(true);
+            }
+        });
+    }
+    // «🧹 Удалить отсутствующие» — ручная команда prune_missing:
+    // чистит записи, чьи файлы больше не на диске, и возвращает число
+    // удалённых (подпись на кнопке). Недоступные НЕ удаляются сами —
+    // только этим явным действием (требование заказчика).
+    {
+        let ui_weak = ui.as_weak();
+        let favorites = favorites_store.clone();
+        let thumbs = thumbs.clone();
+        ui.on_favorites_prune(move || {
+            match favorites.prune_missing() {
+                Ok(removed) => {
+                    log::info!("favorites: prune — удалено {removed} отсутствующих");
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_favorites_prune_label(
+                            if removed == 0 {
+                                "Нечего удалять".to_string()
+                            } else {
+                                format!("Удалено: {removed}")
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    log::error!("favorites: prune не удался: {e}");
+                    if let Some(w) = ui_weak.upgrade() {
+                        w.set_favorites_prune_label("Ошибка удаления (см. лог)".into());
+                    }
+                }
+            }
+            refresh_favorites_list(&favorites, &thumbs, &ui_weak);
+        });
+    }
+    // «▶ Слайдшоу» по избранному: просмотрщик на списке избранного
+    // (с первого фото) + автозапуск слайдшоу с него. Источник «только ♥»
+    // не нужен — весь список уже избранное.
+    {
+        let ctx = viewer_ctx.clone();
+        let favorites = favorites_store.clone();
+        ui.on_favorites_slideshow(move || {
+            log::info!("favorites: слайдшоу по избранному");
+            if !open_favorites_viewer(&ctx, &favorites, None) {
+                log::warn!("favorites: слайдшоу нечего показывать (пусто/недоступно)");
+                return;
+            }
+            // Автозапуск слайдшоу с первого элемента (тот же путь, что и
+            // кнопка «▶ Слайдшоу» в просмотрщике).
+            let count = lock_or_recover(&ctx.photos).len() as i32;
+            let cur = ctx
+                .ui_weak
+                .upgrade()
+                .map(|w| w.get_viewer_index())
+                .unwrap_or(0);
+            let skip = ctx.slideshow_skip_set();
+            let started = ctx.slideshow.borrow_mut().start(count, cur, &skip);
+            if !started {
+                log::warn!("favorites: слайдшоу не запустилось (очередь пуста)");
+                ctx.slideshow_sync_ui();
+                return;
+            }
+            log::info!("favorites: слайдшоу запущено с index={cur} ({count} элементов)");
+            ctx.slideshow_sync_ui();
+            ctx.last_direction.store(1, Ordering::SeqCst);
+            ctx.switch_to_photo(cur, 0, true);
+            ctx.slideshow_after_switch(cur);
+            ctx.slideshow_sync_timer();
+        });
+    }
     // 4.7e-fix3 — «🔄 Пересканировать»: свежий скан папки проекта с диска.
     // Кэш сессии мог быть записан СТАРОЙ версией (например, до поддержки
     // видео) — кнопка честно обновляет список и кэш, без удаления сессии.
@@ -3656,6 +3903,91 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
 
     // --- Этап 1 — колбэки слайдшоу ---
 
+    // 0.7.0 — «▶ Слайдшоу» из верхней панели проекта/папок (замечание
+    // заказчика): запуск по ТЕКУЩЕМУ списку без входа в viewer. Viewer
+    // открывается на ПЕРВОМ фото списка, очередь строится с него (тот же
+    // контракт «старт с текущего элемента», что и у viewer-кнопки).
+    // Существующая viewer-кнопка сохранена — не ломаем запуск с текущего.
+    {
+        let ctx = viewer_ctx.clone();
+        ui.on_gallery_slideshow(move || {
+            let count = lock_or_recover(&ctx.photos).len() as i32;
+            if count == 0 {
+                log::warn!("slideshow: список пуст — нечего показывать");
+                return;
+            }
+            log::info!("slideshow: запуск из панели проекта ({count} элементов)");
+            if let Some(w) = ctx.ui_weak.upgrade() {
+                w.set_viewer_index(0);
+                w.set_show_viewer(true);
+                w.set_viewer_zoom(1.0);
+                w.set_viewer_offset_x(0.0);
+                w.set_viewer_offset_y(0.0);
+                // 0.7.0 — ♥ первого элемента: viewer открыт, подсветка
+                // должна быть актуальна сразу (как при обычном открытии).
+                let fav = {
+                    let p = lock_or_recover(&ctx.photos);
+                    p.first()
+                        .map(|ph| ctx.favorites.is_favorite(&ph.path))
+                        .unwrap_or(false)
+                };
+                w.set_viewer_favorite(fav);
+                w.window().set_fullscreen(true);
+                log::info!("viewer: fullscreen ON");
+            }
+            ctx.last_direction.store(1, Ordering::SeqCst);
+            // Очередь с первого элемента (он уже на экране — перехода нет).
+            let skip = ctx.slideshow_skip_set();
+            let started = ctx.slideshow.borrow_mut().start(count, 0, &skip);
+            if !started {
+                log::warn!("slideshow: показывать нечего (очередь пуста) — не запускаю");
+                ctx.slideshow_sync_ui();
+                return;
+            }
+            ctx.slideshow_sync_ui();
+            // Стартовый элемент: единый switch_to_photo — проигрыватели
+            // стартуют заново, события Static/Hold/Finished гарантированы.
+            ctx.switch_to_photo(0, 0, true);
+            ctx.slideshow_after_switch(0);
+            ctx.slideshow_sync_timer();
+        });
+    }
+
+    // 0.7.0 — блокировка автоскрытия: Slint шлёт агрегированный hold
+    // (курсор над панелью slideshow/анимации или pointer pressed/dragging).
+    // true → стоп hide-таймера (меню не исчезает во время взаимодействия);
+    // false → обычный таймер 2.5с от СЕЙЧАС (ушли с панели / отпустили
+    // бегунок — ровно по ТЗ: «после ухода/окончания interaction запускается
+    // обычный таймер»). mouse_moved при hold=true таймер не трогает.
+    {
+        let ui_weak = ui.as_weak();
+        let timer = controls_timer.clone();
+        let hold = controls_hold.clone();
+        ui.on_controls_hold_changed(move |on| {
+            hold.set(on);
+            if on {
+                // Взаимодействие началось: панель должна остаться видимой,
+                // таймер скрытия гасим ДО истечения.
+                timer.stop();
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_controls_visible(true);
+                }
+            } else {
+                // Взаимодействие закончилось: взводим обычный таймер 2.5с.
+                let ui_weak = ui_weak.clone();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(CONTROLS_HIDE_MS),
+                    move || {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_controls_visible(false);
+                        }
+                    },
+                );
+            }
+        });
+    }
+
     // «▶ Слайдшоу» (верхняя кнопка): запуск с ТЕКУЩЕГО элемента или стоп.
     {
         let ctx = viewer_ctx.clone();
@@ -3709,19 +4041,28 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
     }
     // Интервал, сек: кламп 2..100 (контракт заказчика), применяется к
     // следующему тику (таймер перезапускается с новым интервалом).
+    // 0.7.0 — сохраняется в settings.json (переживает перезапуск).
     {
         let ctx = viewer_ctx.clone();
+        let settings = global_settings.clone();
         ui.on_slideshow_set_interval(move |secs| {
             let secs = clamp_interval(secs);
             log::info!("slideshow: интервал → {secs} сек");
             ctx.slideshow.borrow_mut().set_interval(secs);
             ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
             ctx.slideshow_sync_timer();
+            // 0.7.0 — персистентность: атомик + store на диск.
+            settings
+                .slideshow_interval
+                .store(secs as u8, Ordering::Relaxed);
+            crate::settings::store(&settings);
         });
     }
     // Порядок: sequential | random (random строится заново на проход).
+    // 0.7.0 — сохраняется в settings.json (переживает перезапуск).
     {
         let ctx = viewer_ctx.clone();
+        let settings = global_settings.clone();
         ui.on_slideshow_set_order(move |order| {
             let ord = SlideshowOrder::parse(&order);
             log::info!("slideshow: порядок → {}", ord.as_str());
@@ -3740,15 +4081,25 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
             }
             ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
             ctx.slideshow_sync_timer();
+            // 0.7.0 — персистентность: атомик + store на диск.
+            settings
+                .slideshow_random
+                .store(ord == SlideshowOrder::Random, Ordering::Relaxed);
+            crate::settings::store(&settings);
         });
     }
     // Повтор очереди: после последнего элемента — новый проход.
+    // 0.7.0 — сохраняется в settings.json (переживает перезапуск).
     {
         let ctx = viewer_ctx.clone();
+        let settings = global_settings.clone();
         ui.on_slideshow_set_repeat(move |on| {
             log::info!("slideshow: повтор → {on}");
             ctx.slideshow.borrow_mut().set_repeat(on);
             ctx.slideshow_sync_ui(); // свойство пишет sync (единая точка)
+                                     // 0.7.0 — персистентность: атомик + store на диск.
+            settings.slideshow_repeat.store(on, Ordering::Relaxed);
+            crate::settings::store(&settings);
         });
     }
     // Источник «только избранные»: очередь фильтруется по заглушке
@@ -3774,8 +4125,9 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
             ctx.slideshow_sync_timer();
         });
     }
-    // ♥ — добавить/убрать ТЕКУЩИЙ элемент из избранного (заглушка этапа 1:
-    // in-memory; этап 2 — FavoritesStore с сохранением).
+    // ♥ — добавить/убрать ТЕКУЩИЙ элемент из избранного (этап 2:
+    // персистентный FavoritesStore — сохраняется на диск сразу, переживает
+    // перезапуск приложения).
     {
         let ctx = viewer_ctx.clone();
         ui.on_slideshow_toggle_favorite(move || {
@@ -3907,7 +4259,31 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
     // оконном режиме; на весь экран уходит только просмотр фото.
     {
         let ctx = viewer_ctx.clone();
+        let favorites = favorites_store.clone();
         ui.on_open_viewer(move |model_index| {
+            // Этап 2 — экран «Избранное»: клик по карточке открывает
+            // просмотрщик на ПОЛНОМ списке избранного (порядок добавления,
+            // только доступные пути) с выбранного фото.
+            if ctx
+                .ui_weak
+                .upgrade()
+                .map(|w| w.get_favorites_mode())
+                .unwrap_or(false)
+            {
+                use slint::Model;
+                let path_str: Option<String> = {
+                    let Some(w) = ctx.ui_weak.upgrade() else {
+                        return;
+                    };
+                    let favs = w.get_favorites_list();
+                    favs.row_data(model_index as usize)
+                        .map(|it| it.source_path.to_string())
+                };
+                if !open_favorites_viewer(&ctx, &favorites, path_str) {
+                    log::warn!("favorites: клик — нечего показать (путь недоступен?)");
+                }
+                return;
+            }
             // 4.7a-fix — КОРЕНЬ рассинхрона «клик по миниатюре открывает
             // другое фото»: index из клика — это позиция в МОДЕЛИ
             // thumbnails, а photos — ДРУГОЙ список (расходятся при
@@ -3966,6 +4342,15 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                 w.set_viewer_zoom(1.0);
                 w.set_viewer_offset_x(0.0);
                 w.set_viewer_offset_y(0.0);
+                // Этап 2 — подсветка ♥: открытие фото сверяется с постоянным
+                // хранилищем (раньше ♥ было пустым после запуска приложения).
+                let fav = {
+                    let p = lock_or_recover(&ctx.photos);
+                    p.get(index.max(0) as usize)
+                        .map(|ph| ctx.favorites.is_favorite(&ph.path))
+                        .unwrap_or(false)
+                };
+                w.set_viewer_favorite(fav);
                 // Полноэкранный режим на активном мониторе (где сейчас окно).
                 w.window().set_fullscreen(true);
                 log::info!("viewer: fullscreen ON");
@@ -4051,6 +4436,16 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                 w.set_viewer_zoom(1.0); // сброс зума для нового фото
                 w.set_viewer_offset_x(0.0);
                 w.set_viewer_offset_y(0.0);
+                // 0.7.0 — ♥ нового элемента: кнопка в обычном просмотре
+                // должна подсвечиваться при каждом переходе (как при
+                // открытии и в слайдшоу).
+                let fav = {
+                    let p = lock_or_recover(&ctx.photos);
+                    p.get(idx.max(0) as usize)
+                        .map(|ph| ctx.favorites.is_favorite(&ph.path))
+                        .unwrap_or(false)
+                };
+                w.set_viewer_favorite(fav);
             }
             // 4.3i — единый переход: одно поколение делят миниатюра и чёткое.
             ctx.switch_to_photo(idx, 0, true);
@@ -4107,6 +4502,15 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                 w.set_viewer_zoom(1.0); // сброс зума для нового фото
                 w.set_viewer_offset_x(0.0);
                 w.set_viewer_offset_y(0.0);
+                // 0.7.0 — ♥ нового элемента: синхронизация при переходе
+                // (см. viewer_next).
+                let fav = {
+                    let p = lock_or_recover(&ctx.photos);
+                    p.get(idx.max(0) as usize)
+                        .map(|ph| ctx.favorites.is_favorite(&ph.path))
+                        .unwrap_or(false)
+                };
+                w.set_viewer_favorite(fav);
             }
             // 4.3i — единый переход: одно поколение делят миниатюра и чёткое.
             ctx.switch_to_photo(idx, 0, true);
@@ -4252,12 +4656,22 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
 
     // 4.3e — автоскрытие управления: по движению мыши показываем кнопки
     // и перезапускаем таймер на 2.5с; по истечении — гасим.
+    // 0.7.0 — hold (курсор над панелью или pointer pressed/dragging)
+    // БЛОКИРУЕТ автоскрытие: таймер не взводится, пока hold активен.
+    // После ухода/отпускания hold=false — следующий mouse_moved (или
+    // отпускание) взводит обычный таймер 2.5с. Фокус vs.focus() не тронут.
     {
         let ui_weak = ui.as_weak();
         let timer = controls_timer.clone();
+        let hold = controls_hold.clone();
         ui.on_mouse_moved(move || {
             if let Some(w) = ui_weak.upgrade() {
                 w.set_controls_visible(true);
+                // 0.7.0 — идёт взаимодействие с панелью: таймер скрытия
+                // не взводим (меню не должно исчезать под курсором).
+                if hold.get() {
+                    return;
+                }
                 let ui_weak = ui_weak.clone();
                 timer.start(
                     slint::TimerMode::SingleShot,

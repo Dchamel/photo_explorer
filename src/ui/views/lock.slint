@@ -48,6 +48,31 @@ component TabButton inherits Rectangle {
     TouchArea { clicked => { root.clicked(); } }
 }
 
+// 0.7.0 — TouchArea панелей/кнопок viewer: сообщает Rust о hover/pressed
+// (блокировка автоскрытия нижнего меню — «не исчезает во время
+// взаимодействия») и о движении мыши (reset hide-таймера). Наследует
+// TouchArea: clicked/moved работают как раньше (фокус vs.focus() не трогаем).
+component PanelTouchArea inherits TouchArea {
+    // true = курсор над областью ИЛИ pointer зажат (drag) — автоскрытие
+    // блокируется; false = ушли/отпустили — обычный таймер 2.5с.
+    callback hold-changed(bool);
+    // Движение мыши над областью (как прежний pointer-event move).
+    // Имя НЕ «moved»: TouchArea уже имеет встроенный callback moved
+    // (переопределять нельзя) — поэтому panel-moved.
+    callback panel-moved();
+    // hold — ЧИСТАЯ функция от has-hover/pressed (binding): changed
+    // срабатывает на каждом изменении — наведение/уход, зажатие/отпуск.
+    property <bool> hold: self.has-hover || self.pressed;
+    changed hold => {
+        self.hold-changed(self.hold);
+    }
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.move {
+            self.panel-moved();
+        }
+    }
+}
+
 // 4.7e — галочка фильтра расширений: компактная кнопка-тумблер
 // (подсветка = тип показывается).
 component FilterCheck inherits Rectangle {
@@ -293,6 +318,16 @@ export component GalleryScreen inherits Window {
     // 4.7 — экран «Проекты» (стартовый, VS Code Welcome) поверх галереи.
     in-out property <bool> show-start: false;
     in-out property <[SessionItem]> session-list: [];
+    // Этап 2 — экран «Избранное»: сетка миниатюр из персистентного
+    // хранилища (favorites.json). Недоступные пути — карточки с пометкой
+    // «файл не найден» (не исчезают), кнопка «Удалить отсутствующие»
+    // чистит их вручную (prune_missing).
+    in-out property <bool> favorites-mode: false;
+    in-out property <[ThumbItem]> favorites-list: [];
+    // Сколько недоступных путей сейчас в списке (подпись кнопки prune).
+    in-out property <int> favorites-missing: 0;
+    // Подпись результата prune («Удалено N» / пусто).
+    in-out property <string> favorites-prune-label: "";
     // 4.7g — активная вкладка стартового экрана: 0 = Проекты, 1 = Недавние.
     in-out property <int> start-tab: 0;
     // 4.7g — текущий открытый проект (id; "" = открыт из диалога, не сессия).
@@ -354,6 +389,11 @@ export component GalleryScreen inherits Window {
     in-out property <string> rename-id: "";
     callback open-session(string);   // открыть сессию по id
     callback close-start();          // закрыть экран «Проекты»
+    // Этап 2 — экран «Избранное»: открыть/закрыть, prune, слайдшоу.
+    callback show-favorites();       // открыть экран «Избранное»
+    callback close-favorites();      // закрыть экран «Избранное»
+    callback favorites-prune();      // «Удалить отсутствующие» (prune_missing)
+    callback favorites-slideshow();  // «▶ Слайдшоу» по избранному
     callback show-projects();        // ← вернуться на экран «Проекты»
     callback rename-session(string); // открыть диалог переименования (id)
     callback delete-session(string); // удалить сессию (id)
@@ -396,6 +436,48 @@ export component GalleryScreen inherits Window {
     // Событие проигрывателя анимации для слайдшоу: (index, код 0/1/2 =
     // Static/Hold/Finished). Шлют GIF-аниматор и видео-поток.
     callback slideshow-anim-event(int, int);
+    // 0.7.0 — «▶ Слайдшоу» из панели проекта/папок: запуск по текущему
+    // списку (viewer открывается на первом фото, очередь с него).
+    callback gallery-slideshow();
+    // 0.7.0 — блокировка автоскрытия управления viewer: агрегат hold
+    // (true = курсор над панелью slideshow/анимации или pointer pressed/
+    // dragging) — Rust останавливает hide-таймер; false = обычный 2.5с.
+    callback controls-hold-changed(bool);
+    // 0.7.0 — hold-флаги панелей (агрегация до колбэка): панель анимации
+    // пишет в controls-hold-anim, панель слайдшоу — в controls-hold-
+    // slideshow; обе панели могут существовать одновременно (GIF в
+    // слайдшоу). Удаление панели (anim-active/slideshow-active → false)
+    // сбрасывает ЕЁ флаг — hold не «зависает» после исчезновения панели.
+    in-out property <bool> controls-hold-anim: false;
+    in-out property <bool> controls-hold-slideshow: false;
+    changed controls-hold-anim => {
+        root.controls-hold-changed(root.controls-hold-anim || root.controls-hold-slideshow);
+    }
+    changed controls-hold-slideshow => {
+        root.controls-hold-changed(root.controls-hold-anim || root.controls-hold-slideshow);
+    }
+    // Панель анимации исчезла — её hold сбрасывается (changed выше
+    // пересчитает агрегат и при необходимости отпустит таймер).
+    changed anim-active => {
+        if (!root.anim-active) {
+            root.controls-hold-anim = false;
+        }
+    }
+    // Панель слайдшоу исчезла (стоп) — аналогично.
+    changed slideshow-active => {
+        if (!root.slideshow-active) {
+            root.controls-hold-slideshow = false;
+        }
+    }
+    // Viewer закрыли — обе панели исчезли разом: сбрасываем ОБА флага,
+    // иначе «зависший» hold навсегда блокировал бы автоскрытие в следующей
+    // сессии просмотра (anim-active при закрытии может не меняться).
+    changed show-viewer => {
+        if (!root.show-viewer) {
+            root.controls-hold-anim = false;
+            root.controls-hold-slideshow = false;
+        }
+    }
     // 4.6c-fix4 — доступ к логам из вкладки «Отладка» (Windows).
     callback open-logs-folder();     // открыть папку с логами (проводник)
     callback open-log-file();        // открыть лог в программе по умолчанию
@@ -522,6 +604,25 @@ export component GalleryScreen inherits Window {
                         text: "🔄 Пересканировать";
                         color: Theme.text-primary;
                         font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                // 0.7.0 — «▶ Слайдшоу» в панели проекта/папок (замечание
+                // заказчика): запуск слайдшоу по ТЕКУЩЕМУ списку без входа
+                // в viewer. Кнопка в самом viewer сохранена (запуск с
+                // текущего элемента).
+                Rectangle {
+                    width: 120px;
+                    height: 36px;
+                    border-radius: 8px;
+                    background: Theme.accent;
+                    TouchArea { clicked => { root.gallery-slideshow(); } }
+                    Text {
+                        text: "▶  Слайдшоу";
+                        color: white;
+                        font-size: 12px;
+                        font-weight: 600;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -970,6 +1071,36 @@ export component GalleryScreen inherits Window {
                 }
             }
 
+            // 0.7.0 — ♥ избранного в ОБЫЧНОМ просмотре (замечание заказчика):
+            // раньше кнопка жила только в панели слайдшоу — отметить фото
+            // без запуска слайдшоу было невозможно. Сверху-справа, слева от
+            // «▶ Слайдшоу»; автоскрытие общее (controls-visible). Клик
+            // возвращает фокус FocusScope — клавиатура (Esc/←/→) жива.
+            Rectangle {
+                x: parent.width - 56px - 16px - 118px - 52px;
+                y: 16px;
+                width: 44px;
+                height: 40px;
+                background: root.viewer-favorite ? #2a4d6fcc : #000000aa;
+                border-radius: 20px;
+                border-width: root.viewer-favorite ? 1px : 0px;
+                border-color: #ffffff66;
+                opacity: root.controls-visible ? 1.0 : 0.0;
+                TouchArea {
+                    clicked => {
+                        root.slideshow-toggle-favorite();
+                        vs.focus();
+                    }
+                }
+                Text {
+                    text: root.viewer-favorite ? "♥" : "♡";
+                    color: root.viewer-favorite ? #ff6b81 : white;
+                    font-size: 20px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
             // Этап 1 — «▶ Слайдшоу»: запуск с ТЕКУЩЕГО фото / стоп.
             // Сверху-справа, слева от «×»; автоскрытие общее (controls-visible).
             // Клик возвращает фокус FocusScope — клавиатура (Esc/←/→) жива.
@@ -1076,15 +1207,19 @@ export component GalleryScreen inherits Window {
                 // 4.7d-fix — панель НЕ гаснет под курсором: её TouchArea
                 // сама сообщает о движении мыши (внешний TouchArea вьюера
                 // не видит событий над панелью — они перехватываются).
-                TouchArea {
-                    pointer-event(e) => {
-                        if e.kind == PointerEventKind.move {
-                            root.mouse-moved();
-                        }
-                    }
-                }
-
+                // 0.7.0 — PanelTouchArea ОБЕРТЫВАЕТ содержимое панели:
+                // фильтр ПРЕДКА срабатывает при спуске события к любой
+                // кнопке/слайдеру, поэтому has-hover истинен над ВСЕЙ
+                // панелью, а pressed/drag держат hold, пока тянем бегунок.
+                // Rust блокирует автоскрытие (таймер 2.5с не тикает).
+                PanelTouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    panel-moved => { root.mouse-moved(); }
+                    hold-changed(hold) => { root.controls-hold-anim = hold; }
                 HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
                     padding: 10px;
                     spacing: 12px;
                     alignment: center;
@@ -1198,6 +1333,7 @@ export component GalleryScreen inherits Window {
                         }
                     }
                 }
+                } // 0.7.0 — закрывает PanelTouchArea-обёртку панели анимации
             }
 
             // --- Этап 1 — панель управления слайдшоу (общее внутреннее меню
@@ -1221,15 +1357,19 @@ export component GalleryScreen inherits Window {
                 opacity: root.controls-visible ? 1.0 : 0.0;
                 animate opacity { duration: 200ms; easing: ease-in-out; }
                 // Панель не гаснет под курсором (события перехватываются).
-                TouchArea {
-                    pointer-event(e) => {
-                        if e.kind == PointerEventKind.move {
-                            root.mouse-moved();
-                        }
-                    }
-                }
-
+                // 0.7.0 — PanelTouchArea ОБЕРТЫВАЕТ содержимое панели: фильтр
+                // ПРЕДКА срабатывает при спуске события к любой кнопке/
+                // слайдеру — has-hover истинен над ВСЕЙ панелью, pressed/
+                // drag держат hold, пока тянем бегунок интервала. Rust
+                // блокирует автоскрытие (таймер 2.5с не тикает).
+                PanelTouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    panel-moved => { root.mouse-moved(); }
+                    hold-changed(hold) => { root.controls-hold-slideshow = hold; }
                 HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
                     padding: 10px;
                     spacing: 12px;
                     alignment: center;
@@ -1393,6 +1533,7 @@ export component GalleryScreen inherits Window {
                         }
                     }
                 }
+                } // 0.7.0 — закрывает PanelTouchArea-обёртку панели слайдшоу
             }
         }
     }
@@ -1491,6 +1632,26 @@ export component GalleryScreen inherits Window {
                         color: root.start-tab == 1 ? white : Theme.text-secondary;
                         font-size: 14px;
                         font-weight: root.start-tab == 1 ? 700 : 400;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                // Этап 2 — «♥ Избранное»: вход на экран избранного.
+                // Третий «таб» стартового экрана — минимально инвазивно
+                // по существующей разметке (тот же паттерн, что вкладки).
+                Rectangle {
+                    width: 130px;
+                    height: 36px;
+                    border-radius: 8px;
+                    background: fav-ta.has-hover ? #ffffff14 : transparent;
+                    border-width: fav-ta.has-hover ? 1px : 0px;
+                    border-color: Theme.accent;
+                    fav-ta := TouchArea { clicked => { root.show-favorites(); } }
+                    Text {
+                        text: "♥  Избранное";
+                        color: #ff6b81;
+                        font-size: 14px;
+                        font-weight: 600;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -1596,6 +1757,185 @@ export component GalleryScreen inherits Window {
                                 TouchArea { clicked => { root.delete-session(item.id); } }
                                 Text { text: "🗑"; color: white; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Этап 2 — Экран «Избранное» (поверх галереи, как «Проекты») ---
+    // Сетка миниатюр из персистентного хранилища: клик — открыть просмотрщик
+    // (по полному списку избранного), «▶ Слайдшоу» — показ по избранному.
+    // Недоступные пути — карточки с пометкой «файл не найден» (не исчезают);
+    // кнопка «Удалить отсутствующие» чистит их вручную (prune_missing).
+    if root.favorites-mode : Rectangle {
+        background: #171922fa;
+        VerticalLayout {
+            padding: 32px;
+            spacing: 20px;
+
+            // Шапка: заголовок + счётчик + кнопки (слайдшоу, prune, закрыть).
+            HorizontalLayout {
+                spacing: 16px;
+                Text {
+                    text: "♥";
+                    font-size: 44px;
+                    color: #ff6b81;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Избранное";
+                        color: Theme.text-primary;
+                        font-size: 28px;
+                        font-weight: 800;
+                    }
+                    Text {
+                        text: root.favorites-list.length == 0
+                            ? "Отмечайте фото сердечком ♥ в просмотрщике — они соберутся здесь и переживут перезапуск"
+                            : root.favorites-list.length + " фото · недоступных: " + root.favorites-missing;
+                        color: Theme.text-secondary;
+                        font-size: 14px;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+
+                // «▶ Слайдшоу» — показ по избранному (клик по карточке
+                // открывает просмотрщик, из него запускается слайдшоу).
+                Rectangle {
+                    width: 150px;
+                    height: 44px;
+                    border-radius: 10px;
+                    background: Theme.accent;
+                    TouchArea { clicked => { root.favorites-slideshow(); } }
+                    Text {
+                        text: "▶  Слайдшоу";
+                        color: white;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                // «Удалить отсутствующие» — ручная чистка (prune_missing).
+                Rectangle {
+                    width: 190px;
+                    height: 44px;
+                    border-radius: 10px;
+                    background: #ffffff0d;
+                    border-width: 1px;
+                    border-color: root.favorites-missing > 0 ? Theme.accent : #ffffff2e;
+                    TouchArea { clicked => { root.favorites-prune(); } }
+                    Text {
+                        text: root.favorites-prune-label != ""
+                            ? root.favorites-prune-label
+                            : "🧹 Удалить отсутствующие";
+                        color: root.favorites-missing > 0 ? Theme.text-primary : Theme.text-secondary;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                // «← Назад» — вернуться (на стартовый экран, если пришли
+                // оттуда, иначе в галерею).
+                Rectangle {
+                    width: 110px;
+                    height: 44px;
+                    border-radius: 10px;
+                    background: #ffffff14;
+                    border-width: 1px;
+                    border-color: #ffffff2e;
+                    TouchArea { clicked => { root.close-favorites(); } }
+                    Text {
+                        text: "←  Назад";
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Сетка миниатюр избранного — та же адаптивная раскладка,
+            // что у галереи (переиспользуем паттерн grid: колонки от ширины,
+            // равномерное растягивание ряда).
+            Flickable {
+                vertical-stretch: 1;
+                if root.favorites-list.length == 0 : VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Text {
+                            text: "♥\nПока пусто — отметьте фото сердечком в просмотрщике";
+                            color: Theme.text-secondary;
+                            font-size: 16px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+                fav-grid := Flickable {
+                    property <length> target-card-w: 180px;
+                    property <length> card-h: 200px;
+                    property <length> gap: 12px;
+                    property <int> columns: max(1, floor((self.width - 16px - self.gap) / (self.target-card-w + self.gap)));
+                    property <length> card-w: (self.width - 16px - (self.columns - 1) * self.gap) / self.columns;
+                    property <int> rows: ceil(root.favorites-list.length / self.columns);
+                    content-width: self.width;
+                    content-height: 16px + self.rows * (self.card-h + self.gap);
+                    width: parent.width;
+                    height: parent.height;
+                    for fav [i] in root.favorites-list : Rectangle {
+                        x: 8px + mod(i, fav-grid.columns) * (fav-grid.card-w + fav-grid.gap);
+                        y: 8px + floor(i / fav-grid.columns) * (fav-grid.card-h + fav-grid.gap);
+                        width: fav-grid.card-w;
+                        height: fav-grid.card-h;
+                        background: Theme.panel;
+                        border-radius: 10px;
+                        clip: true;
+                        border-width: fav-card-ta.has-hover ? 2px : 0px;
+                        border-color: Theme.accent;
+
+                        VerticalLayout {
+                            Rectangle {
+                                height: 160px;
+                                clip: true;
+                                Image {
+                                    source: fav.image;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    image-fit: cover;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                // Пометка недоступного пути: файл не найден
+                                // на диске — карточка НЕ исчезает (чистится
+                                // только вручную кнопкой prune).
+                                if fav.is-broken : Rectangle {
+                                    background: #00000088;
+                                    Text {
+                                        text: "⚠ файл не найден";
+                                        color: #ffcccc;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: fav.file-name;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        fav-card-ta := TouchArea {
+                            clicked => { root.open-viewer(i); }
                         }
                     }
                 }

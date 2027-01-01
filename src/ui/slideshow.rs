@@ -467,16 +467,20 @@ impl Default for Slideshow {
 
 /// Временная заглушка хранилища избранного (этап 1): in-memory множество
 /// путей, живёт до закрытия приложения. Реализует контракт
-/// [`crate::core::ports::FavoritesStore`] — этап 2 подменит её
-/// персистентным хранилищем (JSON рядом с сессиями), не меняя порт.
+/// [`crate::core::ports::FavoritesStore`]. Этап 2 подменил её в UI
+/// персистентным хранилищем [`crate::favorites::JsonFavoritesStore`]
+/// (JSON рядом с сессиями), не меняя порт; сама заглушка ОСТАВЛЕНА для
+/// тестов контракта порта (см. тест ниже) — в рантайме не используется.
 /// `RefCell` — внутренняя изменяемость без `unsafe`: заглушка живёт в
 /// UI-потоке (единственный писатель), borrow-паники исключены контрактом
 /// (никакой reentrancy при toggle нет).
+#[allow(dead_code)] // этап 2: используется только в cfg(test)
 #[derive(Debug, Default)]
 pub struct MemoryFavorites {
     paths: std::cell::RefCell<HashSet<std::path::PathBuf>>,
 }
 
+#[allow(dead_code)] // этап 2: используется только в cfg(test)
 impl MemoryFavorites {
     pub fn new() -> Self {
         Self::default()
@@ -506,6 +510,21 @@ impl crate::core::ports::FavoritesStore for MemoryFavorites {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Этап 2 — контракт порта FavoritesStore через in-memory заглушку:
+    /// заглушка осталась в коде именно для тестов (персистентный адаптер
+    /// тестируется отдельно в src/favorites/mod.rs + tests/favorites_tests.rs).
+    #[test]
+    fn memory_favorites_fulfills_store_contract() {
+        use crate::core::ports::FavoritesStore as _;
+        let fav = MemoryFavorites::new();
+        let p = std::path::Path::new("C:/photos/cat.jpg");
+        assert!(!fav.is_favorite(p));
+        assert!(fav.toggle(p), "первый toggle — добавил");
+        assert!(fav.is_favorite(p));
+        assert!(!fav.toggle(p), "второй toggle — снял");
+        assert!(fav.favorites().is_empty());
+    }
 
     fn no_skip() -> HashSet<i32> {
         HashSet::new()
