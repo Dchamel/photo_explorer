@@ -15,7 +15,9 @@ pub mod slideshow;
 
 use anim_cache::{AnimFrame, AnimFramesCache, ANIM_CACHE_MAX_BYTES};
 use anim_playback::{effective_delay_ms, AnimPlayback};
-use slideshow::{clamp_interval, is_animated_ext, AnimEvent, Slideshow, SlideshowOrder, Step};
+use slideshow::{
+    any_favorite, clamp_interval, is_animated_ext, AnimEvent, Slideshow, SlideshowOrder, Step,
+};
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -852,6 +854,8 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
 
     // 4.3e — автоскрытие управления viewer: кнопки гаснут через 2.5с бездействия.
     const CONTROLS_HIDE_MS: u64 = 2500;
+    // 0.7.1 — сколько живёт тост слайдшоу («Нет избранных…»), мс.
+    const SLIDESHOW_TOAST_MS: u64 = 2000;
     let controls_timer = std::rc::Rc::new(slint::Timer::default());
     // 0.7.0 — блокировка автоскрытия: курсор над панелью slideshow/анимации
     // или pointer pressed/dragging (тянем бегунок) — таймер не взводится.
@@ -1149,6 +1153,9 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         /// Этап 1 — таймер автоперехода слайдшоу (интервал 2..100 сек).
         /// Перезапускается на каждом переходе (slideshow_sync_timer).
         slideshow_timer: slint::Timer,
+        /// 0.7.1 — таймер тоста слайдшоу (SingleShot 2 сек): очищает текст
+        /// свойства slideshow-toast (см. `slideshow_show_toast`).
+        slideshow_toast_timer: slint::Timer,
         /// Этап 2 — персистентное хранилище избранного (JSON в AppData):
         /// контракт порта FavoritesStore, реализация — JsonFavoritesStore.
         /// UI-поток — единственный писатель, RefCell внутри ок.
@@ -2037,6 +2044,28 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
             self.slideshow_sync_ui();
             self.slideshow_sync_timer();
         }
+
+        /// 0.7.1 — всплывающее уведомление слайдшоу (тост): пишет текст в
+        /// свойство slideshow-toast и взводит SingleShot-таймер 2 сек (как
+        /// controls_timer), который очищает текст — тост плавно гаснет
+        /// (opacity в lock.slint). Видимость тоста НЕ связана с
+        /// controls-visible: уведомление видно, даже если мышь не двигалась
+        /// и кнопки погасли.
+        fn slideshow_show_toast(&self, text: &str) {
+            if let Some(w) = self.ui_weak.upgrade() {
+                w.set_slideshow_toast(text.into());
+            }
+            let weak = self.ui_weak.clone();
+            self.slideshow_toast_timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(SLIDESHOW_TOAST_MS),
+                move || {
+                    if let Some(w) = weak.upgrade() {
+                        w.set_slideshow_toast("".into());
+                    }
+                },
+            );
+        }
     }
 
     // 4.3i — единый контекст вьюера: колбэки открытия, next/prev и скипа
@@ -2062,6 +2091,7 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
         playback: Arc::new(AnimPlayback::new()),  // 4.7d — панель управления
         slideshow: Rc::new(RefCell::new(Slideshow::new())), // Этап 1 — контроллер
         slideshow_timer: slint::Timer::default(), // Этап 1 — таймер автоперехода
+        slideshow_toast_timer: slint::Timer::default(), // 0.7.1 — таймер тоста
         favorites: favorites_store.clone(),       // Этап 2 — персистентное избранное
         self_weak: RefCell::new(None),            // Этап 1 — заполняется ниже
     });
@@ -4102,12 +4132,37 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
             crate::settings::store(&settings);
         });
     }
-    // Источник «только избранные»: очередь фильтруется по заглушке
-    // избранного (этап 2 подключит персистентное хранилище).
+    // Источник «только избранные»: очередь фильтруется по персистентному
+    // хранилищу (этап 2 — JsonFavoritesStore).
+    // 0.7.1 — фикс бага 0.7.0: при ПУСТОМ избранном rebuild_queue вернул
+    // false → slideshow_stop_ui → slideshow-active=false, а панель
+    // управления видна ТОЛЬКО при slideshow-active — она пропадала
+    // навсегда. Теперь режим НЕ включается: откат флага (контроллер +
+    // UI-свойство через sync), тост, слайдшоу продолжает обычную очередь.
     {
         let ctx = viewer_ctx.clone();
         ui.on_slideshow_set_favorites_only(move |on| {
             log::info!("slideshow: только избранные → {on}");
+            // 0.7.1 — проверка ДО rebuild_queue: есть ли в текущем списке
+            // хоть один путь, отмеченный ♥? Нет — режим не включаем вовсе.
+            if on {
+                let has_any = {
+                    let p = lock_or_recover(&ctx.photos);
+                    any_favorite(p.iter().map(|ph| &ph.path), |path| {
+                        ctx.favorites.is_favorite(path)
+                    })
+                };
+                if !has_any {
+                    log::warn!("slideshow: избранных нет — режим не включаю, показываю тост");
+                    // Откат favorites_only в false: в контроллере здесь, в
+                    // UI-свойстве — единый sync ниже. Слайдшоу НЕ трогаем:
+                    // обычная очередь продолжает идти, панель жива.
+                    ctx.slideshow.borrow_mut().set_favorites_only(false);
+                    ctx.slideshow_show_toast("Нет избранных — отметьте фото сердечком ♥");
+                    ctx.slideshow_sync_ui();
+                    return;
+                }
+            }
             ctx.slideshow.borrow_mut().set_favorites_only(on);
             let count = lock_or_recover(&ctx.photos).len() as i32;
             let cur = ctx
@@ -4159,7 +4214,23 @@ pub fn run_gallery() -> Result<(), slint::PlatformError> {
                 let skip = ctx.slideshow_skip_set();
                 let ok = ctx.slideshow.borrow_mut().rebuild_queue(idx, count, &skip);
                 if !ok {
-                    ctx.slideshow_stop_ui();
+                    // 0.7.1 — сняли последний ♥: очередь опустела. Полный
+                    // стоп прятал панель навсегда (тот же тупик, что у
+                    // кнопки «только ♥» на пустом избранном — баг 0.7.0).
+                    // Вместо стопа выходим из режима с тем же тостом:
+                    // слайдшоу продолжается по обычной очереди.
+                    log::warn!("slideshow: последний ♥ снят — выхожу из режима «только ♥»");
+                    ctx.slideshow.borrow_mut().set_favorites_only(false);
+                    let skip = ctx.slideshow_skip_set();
+                    let ok = ctx.slideshow.borrow_mut().rebuild_queue(idx, count, &skip);
+                    if ok {
+                        ctx.slideshow_show_toast("Нет избранных — отметьте фото сердечком ♥");
+                    } else {
+                        // Показывать нечего вовсе (список пуст/целиком
+                        // битый) — честный стоп.
+                        ctx.slideshow_stop_ui();
+                    }
+                    ctx.slideshow_sync_ui(); // флаг режима сменился — пишем свойство
                 }
                 ctx.slideshow_sync_timer();
             }

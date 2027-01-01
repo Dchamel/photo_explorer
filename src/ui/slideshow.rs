@@ -20,6 +20,9 @@
 //! Избранное: источник очереди «только избранные» — флаг
 //! [`Slideshow::set_favorites_only`]; сами пути передаются снаружи как
 //! skip-множество (UI решает, кто «не избран»; хранилище — этап 2).
+//! 0.7.1: UI не включает режим при пустом избранном — проверка
+//! [`any_favorite`] ДО перестройки очереди (баг 0.7.0: пустая очередь
+//! останавливала слайдшоу, панель управления исчезала навсегда).
 //!
 //! Инвариант позиции: `pos` указывает на последний ПОКАЗАННЫЙ элемент
 //! очереди; −1 = текущий экранный элемент вне очереди (например, не
@@ -75,6 +78,21 @@ pub fn is_animated_ext(ext: &str) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "gif" | "png" | "apng" | "webp" | "mp4" | "webm" | "mov" | "mkv" | "avi"
     )
+}
+
+/// 0.7.1 — есть ли среди путей хоть один избранный? Проверка ДО
+/// [`Slideshow::rebuild_queue`] в обработчике «только ♥»: включать режим
+/// при пустом избранном нельзя — пустая очередь возвращала false из
+/// rebuild, слайдшоу останавливалось и панель управления исчезала
+/// навсегда (баг 0.7.0). Чистая функция: UI-обработчик делегирует
+/// решение ей, чтобы логику можно было тестировать без Slint.
+pub fn any_favorite<I, F>(paths: I, is_favorite: F) -> bool
+where
+    I: IntoIterator,
+    I::Item: AsRef<std::path::Path>,
+    F: Fn(&std::path::Path) -> bool,
+{
+    paths.into_iter().any(|p| is_favorite(p.as_ref()))
 }
 
 /// Событие от проигрывателя анимации (GIF/видео) для слайдшоу.
@@ -770,6 +788,48 @@ mod tests {
         ss.set_favorites_only(true);
         let all: HashSet<i32> = (0..5).collect();
         assert!(!ss.rebuild_queue(0, 5, &all));
+    }
+
+    #[test]
+    fn any_favorite_empty_means_none() {
+        // 0.7.1 — «только ♥» при пустом избранном: ни один путь текущего
+        // списка не отмечен → режим включать нельзя (тост + откат флага).
+        use crate::core::ports::FavoritesStore as _;
+        let fav = MemoryFavorites::new();
+        let paths = [std::path::Path::new("a.jpg"), std::path::Path::new("b.jpg")];
+        assert!(!any_favorite(paths, |p| fav.is_favorite(p)));
+    }
+
+    #[test]
+    fn any_favorite_detects_single_favorite() {
+        // 0.7.1 — хотя бы один избранный путь есть → режим «только ♥»
+        // включается, очередь строится по избранному.
+        use crate::core::ports::FavoritesStore as _;
+        let fav = MemoryFavorites::new();
+        assert!(fav.toggle(std::path::Path::new("b.jpg")));
+        let paths = [std::path::Path::new("a.jpg"), std::path::Path::new("b.jpg")];
+        assert!(any_favorite(paths, |p| fav.is_favorite(p)));
+    }
+
+    #[test]
+    fn favorites_only_exit_after_last_unfavorite_keeps_running() {
+        // 0.7.1 — сняли последний ♥ в режиме «только ♥»: rebuild даёт
+        // пустую очередь (false). UI-реакция: выход из режима (флаг
+        // false) + rebuild по обычному skip — слайдшоу продолжается,
+        // панель не исчезает («тупика» больше нет).
+        let mut ss = Slideshow::new();
+        // Избран только 2 → skip-фильтр «только ♥» прячет остальные.
+        let skip_fav: HashSet<i32> = (0..5).filter(|i| *i != 2).collect();
+        ss.set_favorites_only(true);
+        assert!(ss.start(5, 2, &skip_fav)); // очередь [2]
+                                            // Сняли ♥ с 2 → в режиме «только ♥» очередь пуста.
+        let skip_after: HashSet<i32> = (0..5).collect();
+        assert!(!ss.rebuild_queue(2, 5, &skip_after));
+        // UI-выход из режима: флаг false + очередь по ВСЕМ фото.
+        ss.set_favorites_only(false);
+        assert!(ss.rebuild_queue(2, 5, &no_skip()));
+        assert!(ss.is_running(), "слайдшоу продолжает обычную очередь");
+        assert_eq!(ss.auto_advance(5, &no_skip()), Some(Step::Show(3)));
     }
 
     #[test]

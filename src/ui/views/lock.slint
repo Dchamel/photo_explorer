@@ -381,6 +381,11 @@ export component GalleryScreen inherits Window {
     in-out property <bool> slideshow-repeat: false;
     // Источник «только избранные» (хранилище — этап 2, пока заглушка).
     in-out property <bool> slideshow-favorites-only: false;
+    // 0.7.1 — всплывающее уведомление слайдшоу (пусто = скрыто):
+    // «Нет избранных — отметьте фото сердечком ♥». Живёт 2 сек (таймер
+    // в Rust очищает текст). НЕ зависит от controls-visible: тост виден,
+    // даже если мышь не двигалась и кнопки погасли.
+    in-out property <string> slideshow-toast: "";
     // Текущее фото в избранном (подсветка ♥).
     in-out property <bool> viewer-favorite: false;
     // Диалог переименования проекта (Slint, без нативных диалогов).
@@ -1534,6 +1539,35 @@ export component GalleryScreen inherits Window {
                     }
                 }
                 } // 0.7.0 — закрывает PanelTouchArea-обёртку панели слайдшоу
+            }
+
+            // 0.7.1 — тост слайдшоу: «Нет избранных — отметьте фото
+            // сердечком ♥». Рисуется ПОВЕРХ фото, по центру над нижней
+            // панелью. Видимость — ТОЛЬКО по тексту свойства (пусто =
+            // скрыто): НЕ привязана к controls-visible, чтобы уведомление
+            // показывалось даже при погасших кнопках. Элемент существует
+            // всегда (без TouchArea — клики не перехватывает), а ПЛАВНОЕ
+            // появление/исчезновение даёт opacity 200 мс — как у панелей.
+            Rectangle {
+                height: 44px;
+                width: Math.min(420px, parent.width - 32px);
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height
+                    - (root.anim-active ? 104px : 20px)
+                    - (root.slideshow-active ? 76px : 0px);
+                background: #2a4d6fe6;
+                border-radius: 22px;
+                border-width: 1px;
+                border-color: #ffffff33;
+                opacity: root.slideshow-toast != "" ? 1.0 : 0.0;
+                animate opacity { duration: 200ms; easing: ease-in-out; }
+                Text {
+                    text: root.slideshow-toast;
+                    color: white;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
     }
